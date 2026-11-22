@@ -239,6 +239,59 @@ describe('a poll round with a worker limit', () => {
     expect(log).toContain('The host restarted during this ticket.')
     expect(ticket.inputs.map(input => input.kind)).toEqual(['text', 'text'])
   }, 40_000)
+
+  it('backs off persisted Twitter rate limits (HTTP 429) across poll rounds', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'superagent-twitter-backoff-'))
+    dirs.push(root)
+    const bin = join(root, 'bin')
+    await mkdir(bin, { recursive: true })
+    const countFile = join(root, 'search-count.txt')
+    const cli = join(bin, 'opencli')
+    await writeFile(cli, `#!/usr/bin/env node
+const fs = require('node:fs')
+const cmd = process.argv[3]
+if (cmd === 'whoami') {
+  console.log(JSON.stringify({ ok: true, data: { username: 'smallnest' } }))
+  process.exit(0)
+}
+if (cmd === 'search') {
+  const prev = fs.existsSync(${JSON.stringify(countFile)}) ? Number(fs.readFileSync(${JSON.stringify(countFile)}, 'utf8')) : 0
+  fs.writeFileSync(${JSON.stringify(countFile)}, String(prev + 1))
+  console.log(JSON.stringify({
+    ok: false,
+    error: {
+      code: 'COMMAND_EXEC',
+      message: 'HTTP 429: SearchTimeline fetch failed — rate-limited by Twitter (session quota); retry after cooldown (typically 15-30 min)',
+      exitCode: 1,
+    },
+  }))
+  process.exit(1)
+}
+`, { mode: 0o755 })
+    await chmod(cli, 0o755)
+
+    const settings = SettingsSchema.parse({
+      stateDir: join(root, 'state'),
+      checkout: root,
+      twitter: { enabled: true, cli, query: 'hyla AND @smallnest', pollSeconds: 300, allowed: [] },
+      assess: { binary: join(bin, 'no-assessor') },
+    })
+    const repo = new FileRepositories(settings.stateDir)
+    await repo.open()
+    initRepository(root)
+
+    const logs1: string[] = []
+    await runLoop({ settings, repo, signal: new AbortController().signal, log: line => logs1.push(line), once: true })
+    expect(await readFile(countFile, 'utf8')).toBe('1')
+    expect(logs1.some(line => line.includes('Twitter poll rate-limited; backing off') && line.includes('HTTP 429'))).toBe(true)
+    const backoffUntil = repo.getMeta<number>('twitter:backoffUntil') ?? 0
+    expect(backoffUntil).toBeGreaterThan(Date.now() + 10 * 60_000)
+
+    const logs2: string[] = []
+    await runLoop({ settings, repo, signal: new AbortController().signal, log: line => logs2.push(line), once: true })
+    expect(await readFile(countFile, 'utf8')).toBe('1')
+    expect(logs2.some(line => line.includes('Twitter poll skipped: rate-limit cooldown until'))).toBe(true)
+  }, 20_000)
 })
 
 /** Waits for `check` to hold, failing the test after `ms`. */

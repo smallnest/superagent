@@ -121,6 +121,10 @@ Read this before changing code. Add to it before you finish.
 - 2026-11-22: Writing `<!-- reviewed-through: ... -->` after the `maxLines` loop added +2 lines past `maxLines: 40`, and filtering 1-char tokens in `tokenJaccard` conflated `rule 1` with `rule 2` (`src/lessons.ts`, `tests/lessons.test.ts`).
 - Seen 1× (2026-11-22).
 
+**Each source keeps its own poll clock, and CLI error readers parse stdout JSON and multi-line stderr.**
+- 2026-11-22: `runner.ts` woke every 15 s for Feishu and polled Twitter on every round despite `twitter.pollSeconds: 300`, triggering HTTP 429; `commands.ts` ignored stdout JSON errors (`opencli`) and `feishu.ts` logged only single regex-matched stderr lines (`"error": {`), hiding both the 429 and a remote Feishu bus conflict (`online_instance_cnt=2`).
+- Seen 1× (2026-11-22).
+
 ## Verification
 
 **A test that starts a real agent is opt-in, and says what it costs.**

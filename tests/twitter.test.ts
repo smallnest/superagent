@@ -120,4 +120,22 @@ describe('the twitter source', () => {
     const bareCli = stubCli(`console.log(JSON.stringify({ username: 'smallnest' }))`)
     expect(await twitterAccount(bareCli)).toBe('smallnest')
   })
+
+  it('surfaces opencli stdout JSON error when stderr is empty and exit code is 1', async () => {
+    const cli = stubCli(`
+      console.log(JSON.stringify({
+        ok: false,
+        error: {
+          code: 'COMMAND_EXEC',
+          message: 'HTTP 429: SearchTimeline fetch failed — rate-limited by Twitter (session quota); retry after cooldown (typically 15-30 min)',
+          exitCode: 1,
+        },
+      }))
+      process.exit(1)
+    `)
+
+    await expect(searchTweets(cli, 'hyla AND @smallnest')).rejects.toThrow(
+      /HTTP 429: SearchTimeline fetch failed — rate-limited by Twitter/,
+    )
+  })
 })

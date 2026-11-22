@@ -10,7 +10,7 @@ import { afterAll, describe, expect, it } from 'vitest'
 import { runLoop } from '../src/runner.ts'
 import { readSettings } from '../src/settings.ts'
 import { FileRepositories } from '../src/state/files.ts'
-import { feishuTrigger } from '../src/sources/feishu.ts'
+import { consumeEvents, feishuTrigger } from '../src/sources/feishu.ts'
 import { ticketBranch } from '../src/infra/worktree.ts'
 
 const dirs: string[] = []
@@ -151,6 +151,42 @@ assess:
     expect(await reply()).not.toBe('')
 
   }, 90_000)
+
+  it('extracts multi-line JSON error payloads on stderr without logging raw fragments', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'superagent-feishu-err-'))
+    dirs.push(root)
+    const cli = join(root, 'lark-cli')
+    await writeFile(cli, `#!/usr/bin/env node
+process.stderr.write('[event] remote connection check: online_instance_cnt=2\\n')
+process.stderr.write(JSON.stringify({
+  ok: false,
+  error: {
+    type: 'validation',
+    subtype: 'failed_precondition',
+    message: 'another event bus is already connected',
+    hint: 'stop the owner host/process',
+  },
+}, null, 2) + '\\n')
+process.exit(2)
+`, { mode: 0o755 })
+    await chmod(cli, 0o755)
+
+    const errors: string[] = []
+    let exitCode: number | null | undefined
+    const handle = consumeEvents({
+      cli,
+      signal: new AbortController().signal,
+      onMessage: () => {},
+      onError: message => errors.push(message),
+      onEnded: code => { exitCode = code },
+    })
+
+    await handle.ended
+    expect(exitCode).toBe(2)
+    expect(errors.some(e => e.includes('Feishu event stream error: another event bus is already connected — stop the owner host/process'))).toBe(true)
+    expect(errors.some(e => e.trim() === '"error": {')).toBe(false)
+    expect(errors.some(e => e.includes('The event consumer exited with code 2'))).toBe(true)
+  }, 15_000)
 })
 
 /** Waits for `check` to hold, failing the test after `ms`. */

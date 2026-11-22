@@ -1133,20 +1133,44 @@ export async function runLoop(options: LoopOptions): Promise<void> {
   // A consumer runs for the whole round loop, not for one round: Feishu pushes a message to the stream, and a stream that
   // stops and starts between rounds drops what is sent while it is down. The rounds read what it stored between their steps.
   let handle: StreamHandle | undefined
-  // A run in one process, such as a round on demand, starts its stream again while the process lives; one that ends with the
-  // round also ends its stream, or the process that started it never exits.
-  const stopListening = new AbortController()
-  if (options.once) caller.addEventListener('abort', () => stopListening.abort(), { once: true })
-  if (feishu && listen) {
-    handle = consumeEvents({ cli: feishu.cli, signal: stopListening.signal,
-      onMessage: receive,
-      onListening: (started) => { handle = started },
-      ...options.once ? {} : { onEnded: () => stopListening.abort() },
+  let feishuRestartAt = 0
+  let feishuFailures = 0
+  let activeStopListening: AbortController | undefined
+  const abortFeishu = (): void => { activeStopListening?.abort() }
+  stop.signal.addEventListener('abort', abortFeishu, { once: true })
+  if (options.once) caller.addEventListener('abort', abortFeishu, { once: true })
+  const startFeishu = (): void => {
+    if (!feishu || !listen || signal.aborted) return
+    const controller = new AbortController()
+    activeStopListening = controller
+    handle = consumeEvents({
+      cli: feishu.cli,
+      signal: controller.signal,
+      onReady: () => { feishuFailures = 0 },
+      onMessage: event => { feishuFailures = 0; receive(event) },
+      onListening: started => { handle = started },
+      onEnded: code => {
+        handle = undefined
+        if (activeStopListening === controller) activeStopListening = undefined
+        controller.abort()
+        if (options.once || signal.aborted) return
+        if (code !== 0) {
+          feishuFailures++
+          const baseSec = code === 2 ? 60 : 15
+          const delayMs = Math.min(300_000, baseSec * 1000 * 2 ** Math.min(feishuFailures - 1, 3))
+          feishuRestartAt = Date.now() + delayMs
+          log(`Feishu event consumer stopped (code ${code ?? 'unknown'}); retrying in ${Math.round(delayMs / 1000)}s`)
+        } else {
+          feishuFailures = 0
+          feishuRestartAt = Date.now() + 5_000
+        }
+      },
       // A consumer that could not start is a warning for the log; one that ends with an error is a line in the log, and the
-      // next round starts another.
+      // next due round starts another.
       onError: message => { if (!signal.aborted) log(message) },
     })
   }
+  if (feishu && listen) startFeishu()
   /** Waits for the stream's next line: a line that arrives settles it, and a stream that answers nothing is idle. */
   const nextLine = (): Promise<boolean> => handle ? handle.next(settings.executor.streamIdleMs) : Promise.resolve(false)
   const delivered = new Set<string>()
@@ -1191,15 +1215,23 @@ export async function runLoop(options: LoopOptions): Promise<void> {
     ingest()
     await repo.reload()
   }
+  let nextGithubPollAt = 0
+  let nextGitlabPollAt = 0
+  let nextTwitterPollAt = repo.getMeta<number>('twitter:backoffUntil') ?? 0
+  let twitterCooldownLoggedUntil = 0
   while (!signal.aborted) {
     const round = new Date().toISOString()
     try {
-      if (feishu && listen) identify()
+      if (feishu && listen) {
+        if (!handle && !options.once && Date.now() >= feishuRestartAt) startFeishu()
+        identify()
+      }
       // Ingested before the reload, so this round decides on a message that arrived during it; the next round sees the rest.
       ingest()
       await repo.reload()
       await pull()
-      if (github) {
+      if (github && (options.once || Date.now() >= nextGithubPollAt)) {
+        nextGithubPollAt = Date.now() + github.pollSeconds * 1000
         const triggers = await pollNotifications({
           cli: github.cli, repository: github.repository, agent: login, since, signal,
           seen: id => repo.getMeta<boolean>(seenKey(id)) === true,
@@ -1252,7 +1284,8 @@ export async function runLoop(options: LoopOptions): Promise<void> {
         since = round
         repo.setMeta(pollKey, since)
       }
-      if (gitlab) {
+      if (gitlab && (options.once || Date.now() >= nextGitlabPollAt)) {
+        nextGitlabPollAt = Date.now() + gitlab.pollSeconds * 1000
         try {
           const triggers = await pollTodos({
             cli: gitlab.cli, host: gitlab.host, project: gitlab.project, agent: login, signal,
@@ -1304,19 +1337,41 @@ export async function runLoop(options: LoopOptions): Promise<void> {
       }
       if (workflow) { await reconcileWorkflow(); await proposeIssue(); await pollWorkflowDm(); await reviewMemory() }
       if (twitter) {
-        try {
-          const triggers = await searchTweets(twitter.cli, twitter.query, {
-            seen: id => repo.getMeta<boolean>(`twitter:seen:${id}`) === true,
-            mark: id => repo.setMeta(`twitter:seen:${id}`, true),
-            agentLogin: twitterBot,
-            signal,
-          })
-          for (const trigger of triggers) {
-            const result = engine.receive(trigger)
-            if (result !== 'duplicate') log(`Received Twitter trigger ${trigger.id} from @${trigger.actor.id}`)
+        const persistedBackoff = repo.getMeta<number>('twitter:backoffUntil') ?? 0
+        const dueAt = Math.max(nextTwitterPollAt, persistedBackoff)
+        if (Date.now() < dueAt) {
+          if (persistedBackoff > Date.now() && twitterCooldownLoggedUntil !== persistedBackoff) {
+            log(`Twitter poll skipped: rate-limit cooldown until ${new Date(persistedBackoff).toISOString()}`)
+            twitterCooldownLoggedUntil = persistedBackoff
           }
-        } catch (error) {
-          if (!signal.aborted) log(`Twitter poll failed: ${(error as Error).message}`)
+        } else {
+          try {
+            const triggers = await searchTweets(twitter.cli, twitter.query, {
+              seen: id => repo.getMeta<boolean>(`twitter:seen:${id}`) === true,
+              mark: id => repo.setMeta(`twitter:seen:${id}`, true),
+              agentLogin: twitterBot,
+              signal,
+            })
+            repo.setMeta('twitter:backoffUntil', 0)
+            twitterCooldownLoggedUntil = 0
+            nextTwitterPollAt = Date.now() + twitter.pollSeconds * 1000
+            for (const trigger of triggers) {
+              const result = engine.receive(trigger)
+              if (result !== 'duplicate') log(`Received Twitter trigger ${trigger.id} from @${trigger.actor.id}`)
+            }
+          } catch (error) {
+            const msg = (error as Error).message
+            if (/\b429\b|rate[- ]?limit/i.test(msg)) {
+              const backoffMs = Math.max(twitter.pollSeconds * 1000, 15 * 60_000)
+              nextTwitterPollAt = Date.now() + backoffMs
+              repo.setMeta('twitter:backoffUntil', nextTwitterPollAt)
+              twitterCooldownLoggedUntil = nextTwitterPollAt
+              if (!signal.aborted) log(`Twitter poll rate-limited; backing off for ${Math.round(backoffMs / 60_000)}m (${msg})`)
+            } else {
+              nextTwitterPollAt = Date.now() + twitter.pollSeconds * 1000
+              if (!signal.aborted) log(`Twitter poll failed: ${msg}`)
+            }
+          }
         }
       }
       // Process active watchers
