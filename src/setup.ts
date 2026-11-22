@@ -110,7 +110,7 @@ export const names = (value: string | undefined): string[] =>
 export interface SetupOptions {
   dir: string
   /** What to set up; empty means the GitHub and Feishu Sources. */
-  targets: readonly ('github' | 'feishu' | 'gitlab')[]
+  targets: readonly ('github' | 'feishu' | 'gitlab' | 'twitter')[]
   /** GitHub logins, GitLab usernames or Feishu user names that may ask for work. Empty removes nobody. */
   allow: readonly string[]
   /** A Feishu chat id or name to listen to, instead of reading the settings file. */
@@ -120,7 +120,7 @@ export interface SetupOptions {
   log: (line: string) => void
 }
 
-const MANAGED = ['github', 'feishu', 'gitlab'] as const
+const MANAGED = ['github', 'feishu', 'gitlab', 'twitter'] as const
 
 /**
  * The settings file with only the Source sections replaced, so this command keeps the text an operator wrote.
@@ -320,16 +320,54 @@ export async function setupFeishu(options: SetupOptions): Promise<SetupReport> {
   return { lines, failed }
 }
 
+/** Fills the Twitter/X Source from `opencli twitter whoami`. */
+export async function setupTwitter(options: SetupOptions): Promise<SetupReport> {
+  const lines: string[] = []
+  let failed = false
+  await update(options.dir, async settings => {
+    const cli = settings.twitter?.cli ?? 'opencli'
+    let username = ''
+    try {
+      const info = await runJson<{ username?: string; data?: { username?: string } }>(cli, ['twitter', 'whoami', '-f', 'json'])
+      username = (info.data?.username ?? info.username)?.replace(/^@/, '').trim() ?? ''
+    } catch (error) {
+      lines.push(`Twitter: ${(error as Error).message}`)
+      failed = true
+      return false
+    }
+    const defaultQuery = settings.github?.repository
+      ? `${settings.github.repository}${username ? ` OR @${username}` : ''}`
+      : username ? `@${username}` : 'superagent'
+    const query = settings.twitter?.query || defaultQuery
+    const allowed = options.allow.length ? [...options.allow] : settings.twitter?.allowed ?? []
+    settings.twitter = {
+      ...settings.twitter ?? { enabled: true, cli, query, pollSeconds: 300, allowed: [] },
+      enabled: settings.twitter?.enabled ?? true,
+      cli,
+      query,
+      allowed,
+    }
+    lines.push(`Twitter account: ${username ? `@${username}` : '(authenticated)'} (${cli})`)
+    lines.push(`Twitter query: ${query}`)
+    lines.push(`Allowed handles: ${allowed.join(', ') || '(any matching query)'}`)
+    return true
+  })
+  return { lines, failed }
+}
+
 /** Runs the steps in order and prints what each found; a failed GitHub step still lets Feishu run. */
 export async function setup(options: SetupOptions): Promise<number> {
   // A file that already names its forge keeps it: `setup` fills that section instead of switching the installation over.
   const current = await readSettings(join(options.dir, SETTINGS_FILE)).catch(() => undefined)
   const forge = current?.gitlab?.enabled ? 'gitlab' as const : 'github' as const
-  const targets: readonly ('github' | 'feishu' | 'gitlab')[] = options.targets.length ? options.targets : [forge, 'feishu']
+  const targets: readonly ('github' | 'feishu' | 'gitlab' | 'twitter')[] = options.targets.length ? options.targets : [forge, 'feishu']
   let failed = false
   try {
     for (const target of targets) {
-      const report = target === 'github' ? await setupGithub(options) : target === 'feishu' ? await setupFeishu(options) : await setupGitlab(options)
+      const report = target === 'github' ? await setupGithub(options)
+        : target === 'feishu' ? await setupFeishu(options)
+          : target === 'gitlab' ? await setupGitlab(options)
+            : await setupTwitter(options)
       for (const line of report.lines) options.log(line)
       failed ||= report.failed
     }

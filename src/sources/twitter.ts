@@ -5,6 +5,7 @@
 import { z } from 'zod'
 import { key, threadKey, type ChannelRef, type ThreadRef, type Trigger } from '../core/index.ts'
 import { run, runJson } from '../infra/commands.ts'
+import { sameName } from '../infra/text.ts'
 
 export const SOURCE = 'twitter'
 
@@ -38,8 +39,15 @@ export function tweetTrigger(tweet: TwitterTweet, agentLogin?: string): Trigger 
     text: tweet.text,
     url: tweet.url,
     channel: twitterChannel(tweet.url, tweet.id),
-    meta: { tweetId: tweet.id, author: tweet.author },
+    meta: { tweetId: tweet.id, author: tweet.author, triageCandidate: true },
   }
+}
+
+function unwrapData<T>(raw: T | { data?: T } | null | undefined): T | undefined {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw) && 'data' in raw && raw.data !== undefined) {
+    return raw.data
+  }
+  return (raw ?? undefined) as T | undefined
 }
 
 export async function searchTweets(
@@ -54,14 +62,17 @@ export async function searchTweets(
   } = {},
 ): Promise<Trigger[]> {
   const limit = options.limit ?? 15
-  const tweets = await runJson<TwitterTweet[]>(cli,
+  const raw = await runJson<TwitterTweet[] | { data?: TwitterTweet[] }>(cli,
     ['twitter', 'search', query, '--product', 'live', '--limit', String(limit), '-f', 'json'],
     { signal: options.signal },
   )
+  const tweets = unwrapData(raw)
   const list = Array.isArray(tweets) ? tweets : []
   const triggers: Trigger[] = []
+  const selfHandle = options.agentLogin?.replace(/^@/, '').trim()
   for (const item of list) {
     if (!item.id || !item.text) continue
+    if (selfHandle && sameName(item.author.replace(/^@/, ''), selfHandle)) continue
     if (options.seen?.(item.id)) continue
     options.mark?.(item.id)
     triggers.push(tweetTrigger(item, options.agentLogin))
@@ -80,8 +91,13 @@ export async function replyTweet(
 
 export async function twitterAccount(cli: string, signal?: AbortSignal): Promise<string> {
   try {
-    const info = await runJson<{ username?: string }>(cli, ['twitter', 'whoami', '-f', 'json'], { signal })
-    return info.username ?? ''
+    const raw = await runJson<{ username?: string } | { data?: { username?: string } }>(
+      cli,
+      ['twitter', 'whoami', '-f', 'json'],
+      { signal },
+    )
+    const info = unwrapData(raw)
+    return info?.username?.replace(/^@/, '').trim() ?? ''
   } catch {
     return ''
   }

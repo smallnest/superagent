@@ -18,8 +18,8 @@ export interface PromptInput {
   branchPrefix: string
   /** The operator's own instructions, appended before the report contract. */
   instructions: string
-  /** The Source the request came from; a Feishu chat has no forge account to open a request from. */
-  source?: 'github' | 'feishu' | 'gitlab'
+  /** The Source the request came from; a Feishu chat or Twitter thread has no forge account to open a request from. */
+  source?: 'github' | 'feishu' | 'gitlab' | 'twitter'
   /** The branch the worktree was created on, which the agent pushes instead of naming one itself. */
   branch?: string
   /** The standing rules, from `standingRules`. */
@@ -47,6 +47,14 @@ export interface PromptInput {
   memory?: string[]
   /** True when the ticket should record a new rule in the repository's lessons file when it taught one. */
   reflect?: boolean
+  /** Triage analysis from the prior read-only investigation phase. */
+  triageAnalysis?: string
+  /** Triage implementation plan from the prior read-only investigation phase. */
+  triagePlan?: string
+  /** Key lessons summarized from `LESSONS.md` to guide implementation. */
+  lessons?: string[]
+  /** Standing lessons protocol text loaded from `prompts/lessons.md`. */
+  lessonsPrompt?: string
 }
 
 /**
@@ -65,6 +73,24 @@ export async function standingRules(): Promise<string[]> {
 export async function prReviewRules(): Promise<string> {
   try {
     return (await readFile(join(STANDING_DIR, 'pr-review.md'), 'utf8')).trim()
+  } catch {
+    return ''
+  }
+}
+
+/** Reads the Yetone/Magpie-style triage standing instructions from `prompts/triage.md`. */
+export async function triageRules(): Promise<string> {
+  try {
+    return (await readFile(join(STANDING_DIR, 'triage.md'), 'utf8')).trim()
+  } catch {
+    return ''
+  }
+}
+
+/** Reads the lessons recording instructions from `prompts/lessons.md`. */
+export async function lessonsRules(): Promise<string> {
+  try {
+    return (await readFile(join(STANDING_DIR, 'lessons.md'), 'utf8')).trim()
   } catch {
     return ''
   }
@@ -132,8 +158,8 @@ export function composePrompt(input: PromptInput): string {
   return [
     `# Ticket ${ticket.id}`,
     '',
-    ...source === 'feishu'
-      ? [`You work on the repository \`${repository}\`. The request came from a chat, which has no branch of its own, so open your`,
+    ...source === 'feishu' || source === 'twitter'
+      ? [`You work on the repository \`${repository}\`. The request came from ${source === 'twitter' ? 'Twitter/X' : 'a chat'}, which has no branch of its own, so open your`,
         `${words.request} from a new branch and say in your report where the person can find it.`]
       : [`You work on the repository \`${repository}\`. Your ${words.name} account is \`${agentLogin}\`; every ${words.name} action you take is`,
         'visible to the team under that name.'],
@@ -142,6 +168,13 @@ export function composePrompt(input: PromptInput): string {
     '',
     asked,
     ...notes.filter(Boolean).flatMap(note => ['', '## Notes since the start', '', quote(note)]),
+    ...input.triageAnalysis || input.triagePlan ? [
+      '',
+      '## Triage analysis & plan',
+      '',
+      ...input.triageAnalysis ? [`**Analysis:** ${input.triageAnalysis}`, ''] : [],
+      ...input.triagePlan ? [`**Implementation plan:**\n${input.triagePlan}`] : [],
+    ] : [],
     '',
     '## How to work',
     '',
@@ -165,6 +198,8 @@ export function composePrompt(input: PromptInput): string {
       '- Autonomous run mode: you may inspect, search, and run tests, but do NOT push commits or make permanent mutations.',
       '- If code changes or human decisions are required, report state as "blocked" and provide a "question" for human approval.',
     ] : [],
+    ...input.lessons?.length ? ['', '## Repository lessons (`LESSONS.md`)', '', 'Known rules from prior work in this repository. Follow them:', '', ...input.lessons] : [],
+    ...input.lessonsPrompt?.trim() ? ['', input.lessonsPrompt.trim()] : [],
     ...input.memory?.length ? ['', '## Memory', '', 'Short rules from earlier tickets in this installation. Follow them; the list is capped on purpose.', '', ...input.memory] : [],
     ...standing.filter(Boolean).flatMap(rule => ['', rule]),
     ...instructions.trim() ? ['', '## Team instructions', '', instructions.trim()] : [],

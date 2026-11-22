@@ -295,3 +295,77 @@ export async function closeIssue(input: { cli: string; host: string; project: st
 export async function getIssue(input: { cli: string; host: string; project: string; iid: number; signal?: AbortSignal }): Promise<Issue> {
   return runJson<Issue>(input.cli, apiArgs(input.host, `projects/${projectPath(input.project)}/issues/${input.iid}`), { signal: input.signal })
 }
+
+/** Polls open GitLab issues for Yetone/Magpie-style triage. */
+export async function pollOpenIssuesForTriage(input: {
+  cli: string
+  host: string
+  project: string
+  agent: string
+  ignoreLabels?: readonly string[]
+  signal?: AbortSignal
+  seen: (id: string) => boolean
+  mark: (id: string) => void
+}): Promise<Trigger[]> {
+  let issues: Issue[] = []
+  try {
+    issues = await runJson<Issue[]>(input.cli,
+      apiArgs(input.host, `projects/${projectPath(input.project)}/issues?state=opened&order_by=updated_at&sort=desc&per_page=50`),
+      { signal: input.signal })
+  } catch {
+    return []
+  }
+
+  const ignored = new Set((input.ignoreLabels ?? ['wontfix', 'duplicate', 'invalid']).map(label => label.toLowerCase()))
+  const list = Array.isArray(issues) ? issues : []
+  const triggers: Trigger[] = []
+  for (const issue of list) {
+    const username = issue.author?.username ?? ''
+    if (isBot(issue.author) || sameName(username, input.agent)) continue
+    const labels = issue.labels ?? []
+    if (labels.some(label => ignored.has(label.toLowerCase()))) continue
+    const issueKey = `gitlab:issue:${input.project}#${issue.iid}`
+    if (input.seen(issueKey)) continue
+    input.mark(issueKey)
+
+    const url = issue.web_url ?? gitlabPage(input.host, input.project, issue.iid)
+    triggers.push({
+      id: key('gitlab-issue-triage', input.project, String(issue.iid)),
+      source: SOURCE,
+      threads: [gitlabThread(input.project, issue.iid)],
+      actor: { source: SOURCE, id: username },
+      human: true,
+      at: issue.updated_at ?? new Date().toISOString(),
+      text: `${issue.title}\n\n${issue.description ?? ''}`,
+      channel: gitlabChannel(input.host, input.project, issue.iid, 'issue', url),
+      url,
+      meta: {
+        number: issue.iid,
+        isPr: false,
+        kind: 'issue',
+        repository: input.project,
+        host: input.host,
+        author: username,
+        triageCandidate: true,
+        labels,
+      },
+    })
+  }
+  return triggers
+}
+
+/** Applies GitLab labels to an issue (best-effort). */
+export async function addGitlabIssueLabels(input: {
+  cli: string
+  host: string
+  project: string
+  iid: number
+  labels: readonly string[]
+  signal?: AbortSignal
+}): Promise<void> {
+  const labels = input.labels.map(item => item.trim()).filter(Boolean)
+  if (!labels.length) return
+  await run(input.cli, apiArgs(input.host, `projects/${projectPath(input.project)}/issues/${input.iid}`, [
+    '--method', 'PUT', '--field', `add_labels=${labels.join(',')}`,
+  ]), { signal: input.signal })
+}

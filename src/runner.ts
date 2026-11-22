@@ -1,24 +1,68 @@
-/** How long a reply in a conversation may be: a person reads it on a phone, and the evidence belongs in the pull request. */
-const REPLY_MAX = 200
+import { readFileSync } from 'node:fs'
+import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { deliverable } from './infra/text.ts'
+export { deliverable } from './infra/text.ts'
 
-/** The first sentence of a report summary, short enough to send; the record keeps every word. */
-export function deliverable(summary: string): string {
-  const one = summary.replace(/\s+/g, ' ').trim()
-  // A full stop, question or exclamation mark ends an English sentence only with a space after it, so "v1.2" and
-  // "README.md" stay whole.
-  // Chinese and Japanese sentences need no space after their mark, so those marks end a sentence on their own.
-  const sentence = one.split(/(?<=[.!?])\s|(?<=[\u3002\uff01\uff1f])/)[0] ?? ''
-  const text = (sentence || one).replace(/[\s.!?\u3002\uff01\uff1f]+$/, '')
-  return text.length > REPLY_MAX ? `${text.slice(0, REPLY_MAX - 1).trimEnd()}…` : text || 'The work is done.'
+/** Formats the completion reply for the ticket's origin channel (concise on Twitter, rich Markdown on issues/chats). */
+export function formatCompletionReply(
+  report: { summary: string; details?: string; prs?: string[] },
+  source: string,
+  extra?: { verification?: string; lessonRecorded?: string },
+): string {
+  if (source === 'twitter') {
+    const pr = report.prs?.find(Boolean)
+    const suffix = pr ? ` ${pr}` : ''
+    const maxHead = Math.max(40, 260 - suffix.length)
+    const head = deliverable(report.summary, maxHead)
+    if (suffix && head.length + suffix.length <= 260) return `${head}${suffix}`
+    return deliverable(report.summary, 260)
+  }
+
+  const hasRich = Boolean(report.details?.trim() || report.prs?.length || extra?.verification?.trim() || extra?.lessonRecorded?.trim())
+  if (!hasRich) return deliverable(report.summary)
+
+  const parts: string[] = [report.details?.trim() || report.summary.trim()]
+  if (report.prs?.length) parts.push(`**PR / MR:** ${report.prs.join(', ')}`)
+  if (extra?.verification?.trim()) parts.push(`**Verification:**\n${extra.verification.trim()}`)
+  if (extra?.lessonRecorded?.trim()) parts.push(`**Lesson recorded:** ${extra.lessonRecorded.trim()}`)
+  const body = parts.join('\n\n')
+  return body.length > 3800 ? `${body.slice(0, 3799).trimEnd()}…` : body
 }
 
-function deliver(engine: Engine, repo: FileRepositories, delivered: Set<string>, log: (line: string) => void): void {
+interface StoredTicketReport {
+  summary?: string
+  details?: string
+  prs?: string[]
+  verification?: string
+  lessonRecorded?: string
+}
+
+function readStoredReport(stateDir: string | undefined, ticketId: string): StoredTicketReport | undefined {
+  if (!stateDir) return undefined
+  try {
+    return JSON.parse(readFileSync(join(stateDir, 'tickets', ticketId, 'report.json'), 'utf8')) as StoredTicketReport
+  } catch {
+    return undefined
+  }
+}
+
+function deliver(engine: Engine, repo: FileRepositories, delivered: Set<string>, log: (line: string) => void, stateDir?: string): void {
   for (const ticket of repo.tickets.list()) {
     const report = latestReport(ticket)
     // A ready report ends its ticket, so the conversation that asked gets its answer once the ticket is no longer live.
     if (!ticket.ended || report?.state !== 'ready' || delivered.has(`${ticket.id}@${report.at}`)) continue
     delivered.add(`${ticket.id}@${report.at}`)
-    const text = deliverable(String(report.summary))
+    const trigger = repo.triggers.get(ticket.origin.triggerId)
+    const source = trigger?.source ?? 'github'
+    const stored = readStoredReport(stateDir, ticket.id)
+    const text = stored
+      ? formatCompletionReply(
+          { summary: String(report.summary), ...stored.details ? { details: stored.details } : {}, ...stored.prs ? { prs: stored.prs } : {} },
+          source,
+          { ...stored.verification ? { verification: stored.verification } : {}, ...stored.lessonRecorded ? { lessonRecorded: stored.lessonRecorded } : {} },
+        )
+      : formatCompletionReply({ summary: String(report.summary) }, source)
     try {
       const reply = engine.reply({ purpose: 'result', ticketId: ticket.id, text })
       // An earlier run may have posted it already; the outbox knows, and says so instead of sending it again.
@@ -90,10 +134,28 @@ async function send(
   attentionConfig?: Settings['attention'],
   /** Records that a message went out, so a later round or process does not post it again. */
   sent?: (id: string) => void,
+  repo?: FileRepositories,
 ): Promise<void> {
-  const quiet = isQuietHours(new Date(), attentionConfig?.quietHours)
+  const now = new Date()
+  const quiet = isQuietHours(now, attentionConfig?.quietHours)
   const present = await isUserPresent(attentionConfig?.idleSecondsThreshold)
   const done = (message: OutboundMessage): void => { channel.withdraw(message.id); sent?.(message.id) }
+
+  // Flush quiet-hours morning digest once quiet hours end and morningDigestAt is reached.
+  if (repo && clis.feishu && !quiet && isAfterTime(now, attentionConfig?.quietHours?.morningDigestAt ?? '08:30')) {
+    const queued = repo.getMeta<Array<{ chatId?: string; messageId?: string; text: string; id: string }>>('attention:digest') ?? []
+    if (queued.length) {
+      const summary = `**Morning Digest (${queued.length} deferred notice${queued.length > 1 ? 's' : ''})**\n\n${queued.map(item => `- ${item.text}`).join('\n')}`
+      const target = queued.find(item => item.chatId || item.messageId)
+      try {
+        if (target?.messageId) await reply(clis.feishu, target.messageId, summary, `digest-${now.toISOString().slice(0, 10)}`)
+        else if (target?.chatId) await sendMessage(clis.feishu, { chatId: target.chatId }, summary, `digest-${now.toISOString().slice(0, 10)}`)
+        repo.setMeta('attention:digest', undefined)
+        log(`Sent morning digest with ${queued.length} deferred notice(s)`)
+      } catch (error) { log(`Could not send morning digest: ${(error as Error).message}`) }
+    }
+  }
+
   for (const message of channel.drain()) {
     if (message.channel.source === 'twitter') {
       const address = message.channel.address as { tweetUrl?: string; tweetId?: string }
@@ -109,15 +171,38 @@ async function send(
     if (message.channel.source === 'feishu') {
       const address = message.channel.address as { chatId?: string; messageId?: string }
       if (!clis.feishu) { log(`Cannot answer in ${address.chatId}: the Feishu Source is off`); continue }
+      // Only proactive non-explicit notices are deferred during quiet hours or throttled by attention budget.
+      if (message.kind === 'notice' && repo && attentionConfig) {
+        if (quiet) {
+          const digest = repo.getMeta<Array<{ chatId?: string; messageId?: string; text: string; id: string }>>('attention:digest') ?? []
+          if (!digest.some(item => item.id === message.id)) {
+            digest.push({ ...address, text: message.text, id: message.id })
+            repo.setMeta('attention:digest', digest)
+          }
+          done(message)
+          log(`Quiet hours active; queued notice ${message.id} for morning digest`)
+          continue
+        }
+        const gate = canSendNotification(repo.getMeta<NotifyState>('attention:notifyState'), attentionConfig, now)
+        if (!gate.allowed) {
+          log(`Notice ${message.id} deferred: ${gate.reason}`)
+          continue
+        }
+      }
       if (quiet && message.kind !== 'acknowledgement') {
-        log(`Quiet hours active (23:00-08:00); answered in ${address.chatId} quietly`)
+        log(`Quiet hours active (${attentionConfig?.quietHours?.start ?? '23:00'}-${attentionConfig?.quietHours?.end ?? '08:00'}); answered in ${address.chatId} quietly`)
       } else if (present) {
         log(`User is present at computer; answered in ${address.chatId}`)
       } else {
         log(`User is away; dispatched notification to mobile in ${address.chatId}`)
       }
       try {
-        await reply(clis.feishu, address.messageId!, message.text, message.id)
+        if (address.messageId) await reply(clis.feishu, address.messageId, message.text, message.id)
+        else if (address.chatId) await sendMessage(clis.feishu, { chatId: address.chatId }, message.text, message.id)
+        else continue
+        if (message.kind === 'notice' && repo) {
+          repo.setMeta('attention:notifyState', nextNotifyState(repo.getMeta<NotifyState>('attention:notifyState'), now))
+        }
         done(message)
       } catch (error) { log(`Could not answer in ${address.chatId}: ${(error as Error).message}`) }
       continue
@@ -147,29 +232,29 @@ async function send(
   }
 }
 
-import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import { Engine, type Executor, type Outbox, type OutboundMessage, type Ticket, type Trigger, type Assignment, latestReport, runningAssignment } from './core/index.ts'
+import { Engine, key, type Candidate, type Executor, type Outbox, type OutboundMessage, type Ticket, type Trigger, type Assignment, latestReport, runningAssignment } from './core/index.ts'
 import { runnerFor, type AgentName, type AgentReport, type AgentRunner } from './agents/index.ts'
 import { writeEnvironment, runEnvironment, type EnvironmentAccounts } from './infra/environment.ts'
 import { run } from './infra/commands.ts'
 import type { FileRepositories } from './state/files.ts'
 import type { Settings } from './settings.ts'
-import { composePrompt, standingRules } from './prompts.ts'
-import { buildPolicy, sourceScope } from './policy.ts'
-import { isQuietHours, isUserPresent } from './infra/presence.ts'
+import { composePrompt, lessonsRules, standingRules, triageRules } from './prompts.ts'
+import { buildPolicy, sourceScope, TRIAGE_RULE } from './policy.ts'
+import { canSendNotification, isAfterTime, isQuietHours, isUserPresent, nextNotifyState, type NotifyState } from './infra/presence.ts'
 import { BudgetGuard, type BudgetState } from './infra/budget.ts'
 import { TimerStore } from './infra/timers.ts'
 import { WatcherEngine } from './infra/watchers.ts'
 import { claudeAssessor } from './assess.ts'
-import { assessing, type Decided } from './assessing.ts'
-import { agentLogin, pollNotifications, pollOpenPullRequests } from './sources/github.ts'
-import { closeIssue, closeMergeRequest, getIssue, gitlabLogin, issueTrigger, listOpenIssues, mergeMergeRequest, pollOpenMergeRequests, pollTodos, replyNote } from './sources/gitlab.ts'
+import { assessing, named, type Decided } from './assessing.ts'
+import { addIssueLabels, agentLogin, pollNotifications, pollOpenIssues, pollOpenPullRequests } from './sources/github.ts'
+import { addGitlabIssueLabels, closeIssue, closeMergeRequest, getIssue, gitlabLogin, issueTrigger, listOpenIssues, mergeMergeRequest, pollOpenIssuesForTriage, pollOpenMergeRequests, pollTodos, replyNote } from './sources/gitlab.ts'
 import { botIdentity, chatMembers, consumeEvents, feishuTrigger, recentMessages, reply, sendMessage, type StreamHandle } from './sources/feishu.ts'
 import { MemoryStore, WorkflowStore, memoryCommand, nextIssue, runChecks, workflowCommand, type Command } from './workflow.ts'
 import { replyTweet, searchTweets, twitterAccount } from './sources/twitter.ts'
 import { cleanupWorktree, prepareWorktree, ticketBranch } from './infra/worktree.ts'
 import { runPrVerification } from './infra/pr-verifier.ts'
+import { LessonsManager } from './lessons.ts'
+import { composeTriagePrompt, defaultLabelsForVerdict, formatTriageReply, runTriageAgent, TriageStore, type TriageRecord } from './triage.ts'
 
 /** Where the loop keeps its own bookkeeping, beside the domain state. */
 const pollKey = 'github:poll'
@@ -235,6 +320,8 @@ class AgentExecutor implements Executor {
     }
     prompt: (ticket: Ticket, directory: string, branch?: string, prVerification?: { passed: boolean; markdown: string }) => Promise<string>
     repo?: FileRepositories
+    lessons?: LessonsManager
+    triageStore?: TriageStore
     log?: (line: string) => void
   }) {}
 
@@ -397,7 +484,8 @@ class AgentExecutor implements Executor {
       }
 
       const prompt = await this.options.prompt(ticket, directory, branch, prVerification)
-      const isAutonomous = ticket.mandate.strength === 'inferred' && !isPrReview
+      const isTriagedImplement = ticket.mandate.scope === 'triage_implement'
+      const isAutonomous = ticket.mandate.strength === 'inferred' && !isPrReview && !isTriagedImplement
       const result = await runner.run({
         prompt,
         cwd: directory,
@@ -408,6 +496,63 @@ class AgentExecutor implements Executor {
         readOnly: isAutonomous,
       })
       const report = result.report ?? inferReport(result.finalText, result.ok)
+      let finalState = report.state ?? (result.ok ? 'ready' : 'failed')
+
+      // Run configured triage verification commands inside the ticket directory for triaged implementations.
+      let triageVerification = ''
+      if (isTriagedImplement && finalState === 'ready' && settings.triage.verifyCommands.length) {
+        triageVerification = await runChecks(settings.triage.verifyCommands, directory, controller.signal)
+        if (triageVerification.includes(': FAILED')) {
+          finalState = 'failed'
+          log?.(`Verification failed for triaged ticket ${ticket.id}`)
+        }
+      }
+
+      // Record actionable lessons (or honest no-lesson reason) after each ready implementation.
+      let lessonRecorded = ''
+      if (this.options.lessons && settings.lessons.enabled && settings.lessons.recordAfterImplementation && !isPrReview && !isAutonomous && finalState === 'ready') {
+        if (report.lesson?.rule?.trim()) {
+          try {
+            const recorded = await this.options.lessons.record({
+              rule: report.lesson.rule,
+              why: report.lesson.why || report.summary,
+              evidence: report.lesson.evidence || `ticket ${ticket.id}`,
+              ...report.lesson.section ? { section: report.lesson.section } : {},
+              ticketId: ticket.id,
+            })
+            lessonRecorded = `${recorded.action === 'bumped' ? 'Bumped' : 'Added'} "${recorded.rule}" (Seen ${recorded.seen}×)`
+            log?.(`Lessons: ${lessonRecorded}`)
+          } catch (lessonErr) {
+            log?.(`Could not record lesson for ${ticket.id}: ${(lessonErr as Error).message}`)
+          }
+        } else if (report.noLessonReason?.trim()) {
+          await this.options.lessons.recordNoLesson({ ticketId: ticket.id, reason: report.noLessonReason.trim() }).catch(() => {})
+        }
+      }
+
+      // Persist rich report metadata beside the ticket so `deliver()` can format completion replies cleanly.
+      await mkdir(join(stateDir, 'tickets', ticket.id), { recursive: true })
+      const reportMetaPath = join(stateDir, 'tickets', ticket.id, 'report.json')
+      const reportTemp = `${reportMetaPath}.${process.pid}.tmp`
+      await writeFile(reportTemp, `${JSON.stringify({
+        summary: report.summary,
+        ...report.details ? { details: report.details } : {},
+        ...report.prs?.length ? { prs: report.prs } : {},
+        ...triageVerification ? { verification: triageVerification } : {},
+        ...lessonRecorded ? { lessonRecorded } : {},
+      }, null, 2)}\n`, 'utf8')
+      await rename(reportTemp, reportMetaPath)
+
+      if (isTriagedImplement && this.options.triageStore) {
+        const existingTriage = await this.options.triageStore.get(ticket.origin.triggerId)
+        if (existingTriage) {
+          await this.options.triageStore.save({
+            ...existingTriage,
+            ticketId: ticket.id,
+            implemented: finalState === 'ready',
+          }).catch(() => {})
+        }
+      }
 
       // Handle review actions: merge or close the request the ticket was asked to review.
       if (isPrReview && prNumber && review) {
@@ -467,7 +612,7 @@ class AgentExecutor implements Executor {
         })
       }
       await appendLog(stateDir, ticket.id, prompt, result.raw.slice(-20_000), report)
-      site.reported(ticket.id, { state: report.state ?? (result.ok ? 'ready' : 'failed'), summary: report.summary, question: report.question ?? null })
+      site.reported(ticket.id, { state: finalState, summary: report.summary, question: report.question ?? null })
       // The workflow's summary and close question follow the report; a Feishu outage is a log line, not a lost turn.
       const workflowTrigger = repo?.triggers.get(ticket.origin.triggerId)
       if (this.options.workflow && workflowTrigger?.meta?.workflow === true) {
@@ -621,6 +766,11 @@ export async function runLoop(options: LoopOptions): Promise<void> {
   const repository = github?.repository ?? gitlab?.project ?? settings.checkout
   await writeEnvironment(accounts, settings.executor.blockedCommands)
   const standing = await standingRules()
+  const standingTriage = await triageRules()
+  const standingLessons = await lessonsRules()
+  const triageStore = new TriageStore(settings.stateDir)
+  await triageStore.init()
+  const lessonsManager = new LessonsManager(settings.checkout, settings.stateDir, settings.lessons)
 
   const channel = outbox(repo)
   const destinations = {
@@ -634,11 +784,88 @@ export async function runLoop(options: LoopOptions): Promise<void> {
   // Finished turns wait here for a round to record them, and wake the loop's idle wait so it happens at once.
   const decided = new WorkQueue<Decided>()
   const finished = new WorkQueue<Finished>()
+
+  const triageHandler = async (candidate: Candidate): Promise<import('./assessing.ts').Decided['outcome']> => {
+    const trigger = candidate.triggers[0]
+    if (!trigger) return { kind: 'ignore', reason: 'Empty triage candidate' }
+    const lessonsSummary = settings.lessons.enabled ? await lessonsManager.summaryForPrompt() : []
+    const prompt = composeTriagePrompt({ trigger, settings, standingTriage, lessons: lessonsSummary })
+    const verdict = await runTriageAgent(settings, prompt, signal)
+    const record: TriageRecord = {
+      triggerId: trigger.id,
+      source: trigger.source,
+      actor: trigger.actor.id,
+      ...trigger.url ? { url: trigger.url } : {},
+      at: new Date().toISOString(),
+      verdict,
+      mode: settings.triage.mode,
+      replied: false,
+    }
+    const admittedCategory = verdict.category !== 'other'
+      && settings.triage.categories.includes(verdict.category as 'bug_report' | 'feature_request')
+    if (!admittedCategory || verdict.decision === 'ignore') {
+      await triageStore.save(record)
+      return {
+        kind: 'ignore',
+        reason: `Triage (${verdict.category}): ${verdict.reason || 'not a bug report or feature request'}`,
+        audit: { triage: verdict },
+      }
+    }
+    if (settings.triage.mode === 'observe') {
+      await triageStore.save(record)
+      return {
+        kind: 'ignore',
+        reason: `Observe mode: triage ${verdict.category} -> ${verdict.decision}: "${verdict.title || trigger.text.slice(0, 40)}"`,
+        audit: { would_accept: verdict.decision === 'implement', triage: verdict },
+      }
+    }
+    if (settings.triage.autoLabel) {
+      const labels = defaultLabelsForVerdict(verdict)
+      if (trigger.source === 'github' && github && typeof trigger.meta.number === 'number' && !trigger.meta.isPr) {
+        await addIssueLabels({ cli: github.cli, repository: github.repository, number: trigger.meta.number, labels, signal })
+          .catch(error => log(`Could not label GitHub #${trigger.meta.number}: ${(error as Error).message}`))
+      } else if (trigger.source === 'gitlab' && gitlab && typeof trigger.meta.number === 'number' && !trigger.meta.isPr) {
+        await addGitlabIssueLabels({ cli: gitlab.cli, host: gitlab.host, project: gitlab.project, iid: trigger.meta.number, labels, signal })
+          .catch(error => log(`Could not label GitLab #${trigger.meta.number}: ${(error as Error).message}`))
+      }
+    }
+    const replyText = formatTriageReply(verdict, trigger.source)
+    if (replyText && trigger.channel) {
+      const replyId = key('triage-reply', trigger.id)
+      channel.send({ id: replyId, channel: trigger.channel, text: replyText, kind: 'acknowledgement' })
+      record.replied = true
+      record.replyId = replyId
+    }
+    await triageStore.save(record)
+    if (verdict.decision === 'implement' && settings.triage.mode === 'auto') {
+      return {
+        kind: 'accept',
+        title: verdict.title || named(candidate).title,
+        scope: 'triage_implement',
+        reason: `Triage accepted ${verdict.category}: ${verdict.reason || verdict.title}`,
+        rules: [TRIAGE_RULE],
+        audit: { triage: verdict },
+      }
+    }
+    return {
+      kind: 'ignore',
+      reason: `Triage (${verdict.category} -> ${verdict.decision}): ${verdict.reason || verdict.title}`,
+      audit: { triage: verdict },
+    }
+  }
+
+  const assessor = assessing({
+    settings: () => settings,
+    next: claudeAssessor(settings),
+    ...settings.triage.enabled ? { triage: triageHandler } : {},
+    decided,
+    log,
+  })
   const engine = new Engine({
     repo,
     policy: () => buildPolicy(settings, scope),
     scope,
-    assessor: assessing({ settings: () => settings, next: claudeAssessor(settings), decided, log }),
+    assessor,
     executor: undefined as unknown as Executor,
     outbox: channel,
   })
@@ -688,22 +915,33 @@ export async function runLoop(options: LoopOptions): Promise<void> {
     repository, agent: login, accounts,
     site,
     repo,
+    lessons: lessonsManager,
+    triageStore,
     log,
     ...workflow ? { workflow: { ask: askAbout, done: doneAbout } } : {},
     prompt: async (ticket, directory, branch, prVerification) => {
       const trigger = repo.triggers.get(ticket.origin.triggerId)
-      const source = trigger?.source === 'feishu' ? 'feishu' as const : trigger?.source === 'gitlab' ? 'gitlab' as const : 'github' as const
+      const source = (trigger?.source === 'feishu' || trigger?.source === 'gitlab' || trigger?.source === 'twitter' || trigger?.source === 'github')
+        ? trigger.source
+        : 'github'
       const isPrReview = Boolean(trigger?.meta?.isPr) || ticket.mandate.scope === 'pr_review'
       const prNumber = typeof trigger?.meta?.number === 'number' ? trigger.meta.number : undefined
       // A text input is a note the Engine carries, such as a recovery note after a restart; a fresh turn has not read it.
       const notes = ticket.inputs.flatMap(input => input.kind === 'text' ? [input.text] : [])
-      const readOnly = ticket.mandate.strength === 'inferred' && !isPrReview
+      const isTriagedImplement = ticket.mandate.scope === 'triage_implement'
+      const readOnly = ticket.mandate.strength === 'inferred' && !isPrReview && !isTriagedImplement
       const autoMerge = source === 'gitlab' ? gitlab?.mrReview?.autoMerge : github?.prReview?.autoMerge
+      const triageRec = isTriagedImplement && trigger ? await triageStore.get(trigger.id) : undefined
+      const lessonsList = settings.lessons.enabled && !isPrReview && !readOnly ? await lessonsManager.summaryForPrompt() : []
       return composePrompt({
         ticket, trigger, repository, agentLogin: login, branchPrefix: settings.branchPrefix,
         source, instructions: settings.prompts, branch, standing, notes, readOnly,
         isPrReview, prNumber, prVerification, autoMergeAllowed: Boolean(autoMerge), mergeInto: workflow?.mergeInto,
         shared: settings.executor.worktree === false, memory: memory ? await memory.rules() : [], reflect: Boolean(workflow),
+        ...triageRec?.verdict.analysis ? { triageAnalysis: triageRec.verdict.analysis } : {},
+        ...triageRec?.verdict.plan ? { triagePlan: triageRec.verdict.plan } : {},
+        ...lessonsList.length ? { lessons: lessonsList } : {},
+        ...settings.lessons.enabled && settings.lessons.recordAfterImplementation && !isPrReview && !readOnly ? { lessonsPrompt: standingLessons } : {},
       })
     },
   })
@@ -872,8 +1110,11 @@ export async function runLoop(options: LoopOptions): Promise<void> {
       if (result !== 'duplicate') log(`Received ${trigger.id} from ${trigger.actor.id} on ${trigger.threads[0]!.id}`)
     } catch (error) { log(`Could not store ${trigger.id}: ${(error as Error).message}`) }
   }
+  const observeUnaddressed = feishu?.observeAllMessages ?? settings.triage.enabled
+  const pendingReceives = new Set<Promise<void>>()
   const receive = (event: unknown): void => {
-    void identity.then(bot => feishuTrigger(event, { botAppId: bot.appId, botId: bot.botId, chats, directMessages: feishu?.directMessages ?? true,
+    const work = identity.then(bot => feishuTrigger(event, { botAppId: bot.appId, botId: bot.botId, chats, directMessages: feishu?.directMessages ?? true,
+      observeUnaddressed,
       onInvalid: error => log(`Ignored an event: ${error}`) }))
       .then(trigger => {
         if (!trigger) return
@@ -886,6 +1127,8 @@ export async function runLoop(options: LoopOptions): Promise<void> {
         store(trigger)
       })
       .catch(error => { log(`Could not store an event: ${(error as Error).message}`) })
+    pendingReceives.add(work)
+    void work.finally(() => { pendingReceives.delete(work) })
   }
   // A consumer runs for the whole round loop, not for one round: Feishu pushes a message to the stream, and a stream that
   // stops and starts between rounds drops what is sent while it is down. The rounds read what it stored between their steps.
@@ -944,6 +1187,7 @@ export async function runLoop(options: LoopOptions): Promise<void> {
       if (!await nextLine()) break
     }
     if (signal.aborted) return
+    if (pendingReceives.size) await Promise.allSettled([...pendingReceives])
     ingest()
     await repo.reload()
   }
@@ -985,6 +1229,26 @@ export async function runLoop(options: LoopOptions): Promise<void> {
           }
         }
 
+        if (github.pollOpenIssues ?? settings.triage.enabled) {
+          try {
+            const issueTriggers = await pollOpenIssues({
+              cli: github.cli,
+              repository: github.repository,
+              agent: login,
+              ...github.ignoreLabels ? { ignoreLabels: github.ignoreLabels } : {},
+              signal,
+              seen: id => repo.getMeta<boolean>(`triage:seen:${id}`) === true,
+              mark: id => repo.setMeta(`triage:seen:${id}`, true),
+            })
+            for (const trigger of issueTriggers) {
+              const result = engine.receive(trigger)
+              if (result !== 'duplicate') log(`Received GitHub issue #${trigger.meta?.number} from ${trigger.actor.id} for triage`)
+            }
+          } catch (issueErr: any) {
+            if (!signal.aborted) log(`Issue poll failed: ${issueErr.message}`)
+          }
+        }
+
         since = round
         repo.setMeta(pollKey, since)
       }
@@ -1015,6 +1279,26 @@ export async function runLoop(options: LoopOptions): Promise<void> {
             }
           } catch (error) {
             if (!signal.aborted) log(`Merge request poll failed: ${(error as Error).message}`)
+          }
+        }
+        if (gitlab.pollOpenIssues ?? settings.triage.enabled) {
+          try {
+            const issueTriggers = await pollOpenIssuesForTriage({
+              cli: gitlab.cli,
+              host: gitlab.host,
+              project: gitlab.project,
+              agent: login,
+              ...gitlab.ignoreLabels ? { ignoreLabels: gitlab.ignoreLabels } : {},
+              signal,
+              seen: id => repo.getMeta<boolean>(`triage:seen:${id}`) === true,
+              mark: id => repo.setMeta(`triage:seen:${id}`, true),
+            })
+            for (const trigger of issueTriggers) {
+              const result = engine.receive(trigger)
+              if (result !== 'duplicate') log(`Received GitLab issue #${trigger.meta?.number} from ${trigger.actor.id} for triage`)
+            }
+          } catch (error) {
+            if (!signal.aborted) log(`GitLab issue poll failed: ${(error as Error).message}`)
           }
         }
       }
@@ -1066,8 +1350,9 @@ export async function runLoop(options: LoopOptions): Promise<void> {
           }
         }
       }
-      // Process due timers
+      // Process due timers (sync configured schedules first)
       if (settings.timers?.enabled) {
+        await timerStore.syncSchedules(settings.timers.schedules)
         const dueTimers = await timerStore.getDue(new Date())
         for (const timer of dueTimers) {
           const budgetCheck = await budgetGuard.check()
@@ -1092,6 +1377,18 @@ export async function runLoop(options: LoopOptions): Promise<void> {
           await timerStore.processDue(timer, new Date())
         }
       }
+      // Periodic self-pruning & promotion for LESSONS.md
+      if (settings.lessons.enabled && await lessonsManager.dueForPrune(repo.getMeta<string>('lessons:lastPrunedAt'))) {
+        try {
+          const pruned = await lessonsManager.prune()
+          repo.setMeta('lessons:lastPrunedAt', new Date().toISOString())
+          if (pruned.changed) {
+            log(`Pruned LESSONS.md: ${pruned.beforeLines} -> ${pruned.afterLines} lines (merged ${pruned.mergedCount}, promoted ${pruned.promoted.length}, archived ${pruned.pruned.length})`)
+          }
+        } catch (error) {
+          log(`Could not prune LESSONS.md: ${(error as Error).message}`)
+        }
+      }
       // The Engine queues an Eval per new thread; running it hands an unaddressed candidate to the assessor.
       engine.evaluateDue()
       decide(engine, decided.drain(), log)
@@ -1101,9 +1398,9 @@ export async function runLoop(options: LoopOptions): Promise<void> {
       await pull()
       inRound.clear()
       // The report goes back to where the person asked before any other message, so the answer reads as the outcome.
-      deliver(engine, repo, delivered, log)
+      deliver(engine, repo, delivered, log, settings.stateDir)
       await repo.flush()
-      await send(channel, destinations, log, settings.attention, markSent)
+      await send(channel, destinations, log, settings.attention, markSent, repo)
       await repo.flush()
       // A ticket can end outside a turn, such as one the operator declined or one whose issue was closed on GitLab; its
       // worktree is cleaned here, while a turn's own cleanup waits in `execute`'s finally.
@@ -1129,14 +1426,19 @@ export async function runLoop(options: LoopOptions): Promise<void> {
       left -= Date.now() - began
     }
   }
-  // A one-round process finishes what it started: waiting for the turns keeps an agent that needs longer than a round
-  // alive, and the extra delivery posts the report it wrote instead of leaving it to the next cron run.
+  // A one-round process finishes what it started: waiting for async triage/assessments first, posting initial triage
+  // replies, then waiting for implementation turns and posting completion summaries.
   if (options.once && options.finish) {
+    await assessor.idle()
+    decide(engine, decided.drain(), log)
+    await repo.flush()
+    await send(channel, destinations, log, settings.attention, markSent, repo)
+    await repo.flush()
     await executor.idle()
     await Promise.allSettled([...commands])
-    deliver(engine, repo, delivered, log)
+    deliver(engine, repo, delivered, log, settings.stateDir)
     await repo.flush()
-    await send(channel, destinations, log, settings.attention, markSent)
+    await send(channel, destinations, log, settings.attention, markSent, repo)
     await repo.flush()
     // Turns that ended during `idle()` cleaned themselves; this covers one ended by a command after the last round.
     await executor.cleanupEnded()

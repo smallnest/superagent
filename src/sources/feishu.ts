@@ -59,6 +59,8 @@ export function feishuTrigger(input: unknown, options: {
   /** Chat ids the Source listens to, mapped to whether the chat is a direct chat. */
   chats: ReadonlyMap<string, boolean>
   directMessages: boolean
+  /** When true, unaddressed messages in listened group chats also produce Triggers for triage/policy evaluation. */
+  observeUnaddressed?: boolean
   /** Receives the line the event did not match, so a parse failure is visible instead of silent. */
   onInvalid?: (error: string) => void
 }): Trigger | undefined {
@@ -73,8 +75,8 @@ export function feishuTrigger(input: unknown, options: {
   if (direct ? !directMessages : !chats.has(event.chat_id)) return undefined
   // Feishu reports the bot in a mention as its own id; the open id needs a chat to read, so an unknown one still matches.
   const mentioned = event.mentions.some(mention => !botId || mention.id === botId || mention.id === botAppId)
-  // In a group the bot hears only what is addressed to it; a message about something else is not a request.
-  if (!direct && !mentioned) return undefined
+  // In a group the bot hears only what is addressed to it unless unaddressed observation is enabled.
+  if (!direct && !mentioned && !options.observeUnaddressed) return undefined
   const url = event.message_app_link
   return {
     id: key('feishu', event.message_id),
@@ -82,12 +84,19 @@ export function feishuTrigger(input: unknown, options: {
     threads: [feishuThread(event.chat_id, event.root_id, event.message_id)],
     actor: { source: SOURCE, id: senderId },
     human: senderType === 'user',
-    ...(direct ? { addressed: 'direct' as const } : { addressed: 'mention' as const }),
+    ...(direct ? { addressed: 'direct' as const } : mentioned ? { addressed: 'mention' as const } : {}),
     at: feishuTime(event.create_time),
     text: withMentionNames(event.content, event.mentions),
     channel: feishuChannel(event.chat_id, event.message_id, direct),
     ...url ? { url } : {},
-    meta: { chatId: event.chat_id, messageId: event.message_id, direct, mentioned, ...event.root_id ? { rootId: event.root_id } : {} },
+    meta: {
+      chatId: event.chat_id,
+      messageId: event.message_id,
+      direct,
+      mentioned,
+      ...!direct && !mentioned ? { triageCandidate: true } : {},
+      ...event.root_id ? { rootId: event.root_id } : {},
+    },
   }
 }
 

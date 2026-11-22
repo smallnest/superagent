@@ -13,6 +13,46 @@ export interface QuietHoursConfig {
   enabled: boolean
   start: string // e.g. "23:00"
   end: string   // e.g. "08:00"
+  morningDigestAt?: string // e.g. "08:30"
+}
+
+export interface NotifyState {
+  date: string
+  count: number
+  lastSentAt?: string
+}
+
+/** True when `now` is at or after the local wall-clock `HH:MM` time on the current day. */
+export function isAfterTime(now = new Date(), hhmm = '08:30'): boolean {
+  const [h = 8, m = 30] = hhmm.split(':').map(Number)
+  return now.getHours() * 60 + now.getMinutes() >= h * 60 + m
+}
+
+/** Checks whether a proactive notification fits within `minNotifyIntervalMinutes` and `maxDailyNotifications`. */
+export function canSendNotification(
+  state: NotifyState | undefined,
+  config: { minNotifyIntervalMinutes: number; maxDailyNotifications: number },
+  now = new Date(),
+): { allowed: boolean; reason?: string } {
+  const today = now.toISOString().slice(0, 10)
+  const current = state?.date === today ? state : { date: today, count: 0 }
+  if (current.count >= config.maxDailyNotifications) {
+    return { allowed: false, reason: `Daily notification limit reached (${current.count}/${config.maxDailyNotifications})` }
+  }
+  if (current.lastSentAt && config.minNotifyIntervalMinutes > 0) {
+    const elapsedMin = (now.getTime() - Date.parse(current.lastSentAt)) / 60_000
+    if (Number.isFinite(elapsedMin) && elapsedMin < config.minNotifyIntervalMinutes) {
+      return { allowed: false, reason: `Notification cooldown active (${Math.ceil(config.minNotifyIntervalMinutes - elapsedMin)}m left)` }
+    }
+  }
+  return { allowed: true }
+}
+
+/** Increments daily notification count and timestamps `lastSentAt`. */
+export function nextNotifyState(state: NotifyState | undefined, now = new Date()): NotifyState {
+  const today = now.toISOString().slice(0, 10)
+  const current = state?.date === today ? state : { date: today, count: 0 }
+  return { date: today, count: current.count + 1, lastSentAt: now.toISOString() }
 }
 
 /**

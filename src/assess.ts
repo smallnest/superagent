@@ -9,6 +9,7 @@
 import { z } from 'zod'
 import { directionAllowed, RuleAssessmentSchema, type Assessment, type Candidate, type Thread, type Trigger } from './core/index.ts'
 export type { Assessment }
+import { runnerFor, type AgentName } from './agents/index.ts'
 import { runProcess } from './agents/process.ts'
 import { UNASKED_RULE } from './policy.ts'
 import type { Settings } from './settings.ts'
@@ -95,19 +96,34 @@ export function parseAssessment(text: string): Assessment {
 export function claudeAssessor(settings: Settings): (candidate: Candidate) => Promise<Assessment> {
   return async candidate => {
     const { agent, binary, model } = settings.assess
-    if (agent !== 'claude') throw new Error(`The assessor runs on claude; settings.assess.agent is ${agent}`)
-    // The agent's own credentials and its CLI wrappers make a ticket work; an assessment only reads, so it gets the plain ones.
     const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined))
-    const result = await runProcess(binary ?? 'claude', ['-p', '--output-format', 'json', ...model ? ['--model', model] : []], {
+    const prompt = assessmentPrompt(candidate, settings)
+    if (agent === 'claude') {
+      // The agent's own credentials and its CLI wrappers make a ticket work; an assessment only reads, so it gets the plain ones.
+      const result = await runProcess(binary ?? 'claude', ['-p', '--output-format', 'json', ...model ? ['--model', model] : []], {
+        cwd: settings.checkout,
+        env,
+        stdin: prompt,
+        signal: AbortSignal.timeout(120_000),
+        timeoutMs: 120_000,
+      })
+      if (result.exitCode !== 0) throw new Error(`The assessor exited ${result.exitCode}: ${result.stderr.slice(-500)}`)
+      const envelope = JSON.parse(result.stdout) as { result?: string; is_error?: boolean }
+      if (envelope.is_error) throw new Error(`The assessor failed: ${envelope.result ?? ''}`.slice(0, 500))
+      return parseAssessment(envelope.result ?? '')
+    }
+    const runner = runnerFor(agent as AgentName, binary)
+    const result = await runner.run({
+      prompt,
       cwd: settings.checkout,
       env,
-      stdin: assessmentPrompt(candidate, settings),
       signal: AbortSignal.timeout(120_000),
       timeoutMs: 120_000,
+      model,
+      readOnly: true,
     })
-    if (result.exitCode !== 0) throw new Error(`The assessor exited ${result.exitCode}: ${result.stderr.slice(-500)}`)
-    const envelope = JSON.parse(result.stdout) as { result?: string; is_error?: boolean }
-    if (envelope.is_error) throw new Error(`The assessor failed: ${envelope.result ?? ''}`.slice(0, 500))
-    return parseAssessment(envelope.result ?? '')
+    const text = result.finalText.trim() || result.raw.trim()
+    if (!result.ok && !text) throw new Error(`The assessor (${agent}) exited ${result.exitCode}`)
+    return parseAssessment(text)
   }
 }

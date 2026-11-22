@@ -56,4 +56,26 @@ describe('the configuration file', () => {
     expect(settings.twitter?.pollSeconds).toBe(120)
     expect(settings.twitter?.allowed).toEqual(['alice', 'bob'])
   })
+
+  it('reads and round-trips triage and lessons settings', () => {
+    const parsed = parseYaml([
+      'stateDir: /tmp/state',
+      'checkout: /tmp/repo',
+      'triage:',
+      '  enabled: true',
+      '  mode: auto',
+      '  categories: [bug_report, feature_request]',
+      '  verifyCommands: ["pnpm check"]',
+      'lessons:',
+      '  enabled: true',
+      '  maxLines: 180',
+      '  promoteThreshold: 3',
+      '  promoteTo: AGENTS.md',
+    ].join('\n'))
+    const settings = SettingsSchema.parse(parsed)
+    expect(settings.triage).toMatchObject({ enabled: true, mode: 'auto', verifyCommands: ['pnpm check'] })
+    expect(settings.lessons).toMatchObject({ enabled: true, maxLines: 180, promoteThreshold: 3, promoteTo: 'AGENTS.md' })
+    const roundTripped = SettingsSchema.parse(parseYaml(stringifyYaml(settings)))
+    expect(roundTripped).toEqual(settings)
+  })
 })

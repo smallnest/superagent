@@ -1,7 +1,13 @@
-/** Proves `superagent --version` reports the version the package actually ships. */
 import { readFileSync } from 'node:fs'
-import { describe, expect, it, vi } from 'vitest'
+/** Proves `superagent --version`, `status --json`, `lessons`, `triage`, and `logs` CLI commands. */
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import { main, VERSION } from '../src/cli.ts'
+
+const dirs: string[] = []
+afterAll(async () => { await Promise.all(dirs.map(dir => rm(dir, { recursive: true, force: true }))) })
 
 const shipped = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version
 
@@ -31,5 +37,41 @@ describe('the version', () => {
     const result = await run(['--help'])
     expect(result.code).toBe(0)
     expect(result.out).toContain('superagent --version')
+    expect(result.out).toContain('superagent triage')
+    expect(result.out).toContain('superagent lessons')
+  })
+})
+
+describe('status, triage, lessons, and logs commands', () => {
+  it('initializes an installation, manages LESSONS.md, and reports JSON status', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'superagent-cli-'))
+    dirs.push(root)
+
+    expect((await run(['init', root])).code).toBe(0)
+    expect((await run(['lessons', root, 'add', '--rule', 'Never skip tests', '--why', 'Catches regressions', '--evidence', 'test-1'])).code).toBe(0)
+
+    const statsRes = await run(['lessons', root, 'stats'])
+    expect(statsRes.code).toBe(0)
+    expect(statsRes.out).toContain('Rules: 1')
+
+    const pruneRes = await run(['lessons', root, 'prune', '--dry-run'])
+    expect(pruneRes.code).toBe(0)
+    expect(pruneRes.out).toContain('dry-run')
+
+    const statusRes = await run(['status', root, '--json'])
+    expect(statusRes.code).toBe(0)
+    const parsed = JSON.parse(statusRes.out)
+    expect(parsed.exists).toBe(true)
+    expect(parsed.lessons.entryCount).toBe(1)
+
+    const triageRes = await run(['triage', root, '--json'])
+    expect(triageRes.code).toBe(0)
+    expect(JSON.parse(triageRes.out).records).toEqual([])
+
+    const logsRes = await run(['logs', root])
+    expect(logsRes.code).toBe(0)
+    expect(logsRes.out).toContain('No tickets yet.')
+
+    expect(await readFile(join(root, 'LESSONS.md'), 'utf8')).toContain('Never skip tests.')
   })
 })

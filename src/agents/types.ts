@@ -15,10 +15,21 @@ export interface AgentReport {
   summary: string
   /** `ready` when the work is ready for review, `blocked` when a person must act, `failed` when it cannot finish. */
   state?: 'ready' | 'blocked' | 'failed'
+  /** Rich Markdown completion summary (what changed, files touched, checks run) for issue/PR/chat replies. */
+  details?: string
   /** Pull request URLs the work produced. */
   prs?: string[]
   /** A question when `state` is `blocked`, naming what the person must supply. */
   question?: string
+  /** Actionable lesson learned during this task to record in `LESSONS.md`, or `null` if none. */
+  lesson?: {
+    rule: string
+    why: string
+    evidence?: string
+    section?: string
+  } | null
+  /** Honest reason why no lesson was recorded when `lesson` is null/omitted. */
+  noLessonReason?: string
   /** Anything else the agent wants on the record. */
   notes?: string
   /** Optional delay in seconds after which the agent requests an autonomous follow-up wake. */
@@ -82,10 +93,12 @@ export function reportInstructions(): string {
     `Before you stop, write \`${REPORT_FILE}\` in your working directory as one JSON object with these keys:`,
     '',
     '- `summary` (required): one short sentence a person can act on, under 200 characters. It is the reply the person sees,',
-    '  so leave file names, test counts and other evidence out of it; put that in your pull request or your last message.',
+    '  so leave file names, test counts and other evidence out of it; put that in your pull request, `details`, or your last message.',
     '- `state`: `ready` when the work is ready for review, `blocked` when a person must supply something, `failed` when it cannot finish.',
+    '- `details` (optional): concise Markdown implementation summary (what changed, files touched, checks run) for issue/PR/chat replies.',
     '- `prs`: the pull request URLs you opened, when any.',
     '- `question`: what the person must supply, when `state` is `blocked`.',
+    '- `lesson` (optional): `{"rule": "...", "why": "...", "evidence": "...", "section": "..."}` when this task taught a non-obvious repository rule, or `null` with `noLessonReason` explaining why none applied.',
     '',
     'Write nothing else to that file. If you cannot write it, say the same in your last message.',
   ].join('\n')

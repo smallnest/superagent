@@ -18,3 +18,17 @@ export const fill = (template: string, values: Record<string, string>): string =
 /** Case-insensitive comparison for GitHub logins and repository names. */
 export const sameName = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase()
 export const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/** How long a reply in a conversation may be: a person reads it on a phone, and the evidence belongs in the pull request. */
+export const REPLY_MAX = 200
+
+/** The first sentence of a report summary, short enough to send; the record keeps every word. */
+export function deliverable(summary: string, max = REPLY_MAX): string {
+  const one = summary.replace(/\s+/g, ' ').trim()
+  // A full stop, question or exclamation mark ends an English sentence only with a space after it, so "v1.2" and
+  // "README.md" stay whole.
+  // Chinese and Japanese sentences need no space after their mark, so those marks end a sentence on their own.
+  const sentence = one.split(/(?<=[.!?])\s|(?<=[\u3002\uff01\uff1f])/)[0] ?? ''
+  const text = (sentence || one).replace(/[\s.!?\u3002\uff01\uff1f]+$/, '')
+  return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text || 'The work is done.'
+}

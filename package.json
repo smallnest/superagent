@@ -2,7 +2,7 @@
   "name": "superagent-skill",
   "version": "0.5.8",
   "type": "module",
-  "description": "A headless, file-backed agent that turns requests from GitHub issues, Feishu chats, or Twitter mentions into tickets and runs each ticket on a configurable coding agent: Claude Code, Codex or opencode.",
+  "description": "An always-on maintainer agent that watches GitHub/GitLab issues, Feishu chats, and Twitter/X, triages bugs and features like yetone/magpie, implements accepted work in isolated worktrees, replies with summaries, and self-evolves LESSONS.md across Claude Code, Codex, and opencode.",
   "bin": {
     "superagent": "bin/superagent.js"
   },
@@ -33,15 +33,21 @@
     "opencode",
     "feishu",
     "github",
+    "gitlab",
     "twitter",
     "always-on",
-    "automation",
+    "triage",
+    "maintainer",
+    "bug-report",
+    "feature-request",
+    "lessons",
     "tickets"
   ],
   "files": [
     "bin",
     "lib",
     "README.md",
+    "README.zh.md",
     "SKILL.md",
     "LICENSE",
     "prompts"

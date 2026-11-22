@@ -10,10 +10,11 @@
  */
 import { z } from 'zod'
 import { key, threadKey, type ChannelRef, type ThreadRef, type Trigger } from '../core/index.ts'
-import { runJson } from '../infra/commands.ts'
+import { run, runJson } from '../infra/commands.ts'
 import { escapeRegExp, sameName } from '../infra/text.ts'
 
 export const SOURCE = 'github'
+export const DEFAULT_IGNORE_LABELS = ['wontfix', 'duplicate', 'invalid'] as const
 
 /** A thread identifier for an Issue or pull request number; both share one sequence in GitHub. */
 export const githubThread = (number: number): ThreadRef => ({ source: SOURCE, id: String(number) })
@@ -225,4 +226,90 @@ export async function pollOpenPullRequests(input: {
     input.mark(prKey)
   }
   return triggers
+}
+
+export const IssueItemSchema = z.looseObject({
+  number: z.number(),
+  title: z.string(),
+  body: z.string().nullish(),
+  user: UserSchema,
+  labels: z.array(z.looseObject({ name: z.string() })).default([]),
+  html_url: z.string().nullish(),
+  created_at: z.string().nullish(),
+  updated_at: z.string().nullish(),
+  pull_request: z.unknown().optional(),
+})
+export type IssueItem = z.infer<typeof IssueItemSchema>
+
+/**
+ * Polls open GitHub issues (excluding pull requests) for Yetone/Magpie-style triage.
+ */
+export async function pollOpenIssues(input: {
+  cli: string
+  repository: string
+  agent: string
+  ignoreLabels?: readonly string[]
+  signal?: AbortSignal
+  seen: (id: string) => boolean
+  mark: (id: string) => void
+}): Promise<Trigger[]> {
+  let issues: IssueItem[] = []
+  try {
+    issues = await runJson<IssueItem[]>(input.cli, [
+      'api',
+      `repos/${input.repository}/issues?state=open&sort=updated&direction=desc&per_page=50`,
+    ], { signal: input.signal })
+  } catch {
+    return []
+  }
+
+  const ignored = new Set((input.ignoreLabels ?? DEFAULT_IGNORE_LABELS).map(label => label.toLowerCase()))
+  const list = Array.isArray(issues) ? issues : []
+  const triggers: Trigger[] = []
+  for (const issue of list) {
+    // GitHub's /issues endpoint includes pull requests; PRs are handled by pollOpenPullRequests.
+    if (issue.pull_request !== undefined) continue
+    if (!issue.user || !isHumanLogin(issue.user) || sameName(issue.user.login, input.agent)) continue
+    const labels = (issue.labels ?? []).map(label => label.name).filter(Boolean)
+    if (labels.some(label => ignored.has(label.toLowerCase()))) continue
+    const issueKey = `github:issue:${input.repository}#${issue.number}`
+    if (input.seen(issueKey)) continue
+    input.mark(issueKey)
+
+    const url = issue.html_url ?? githubPage(input.repository, issue.number, false)
+    triggers.push({
+      id: key('github-issue', input.repository, String(issue.number)),
+      source: SOURCE,
+      threads: [githubThread(issue.number)],
+      actor: { source: SOURCE, id: issue.user.login },
+      human: true,
+      at: issue.updated_at ?? issue.created_at ?? new Date().toISOString(),
+      text: `${issue.title}\n\n${issue.body ?? ''}`,
+      channel: githubChannel(input.repository, issue.number, url),
+      url,
+      meta: {
+        number: issue.number,
+        isPr: false,
+        kind: 'issue',
+        repository: input.repository,
+        author: issue.user.login,
+        triageCandidate: true,
+        labels,
+      },
+    })
+  }
+  return triggers
+}
+
+/** Applies GitHub labels to an issue (best-effort). */
+export async function addIssueLabels(input: {
+  cli: string
+  repository: string
+  number: number
+  labels: readonly string[]
+  signal?: AbortSignal
+}): Promise<void> {
+  const labels = input.labels.map(item => item.trim()).filter(Boolean)
+  if (!labels.length) return
+  await run(input.cli, ['issue', 'edit', String(input.number), '--repo', input.repository, '--add-label', labels.join(',')], { signal: input.signal })
 }

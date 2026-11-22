@@ -31,9 +31,10 @@ export function sourceScope(settings: Settings): SourceScope {
       const project = (input.meta.repository as string | undefined) ?? gitlab.project
       if (!project) return { listened: false, reason: 'unsupported' }
       if (project.toLowerCase() !== gitlab.project.toLowerCase()) return { listened: false, reason: 'otherRepository' }
-      // A to-do is addressed to the agent; an open merge request is only watched when review polling is on.
+      // A to-do is addressed to the agent; open merge requests or open issues for triage are observed when enabled.
       const isMr = Boolean(input.meta.isPr) && Boolean(gitlab.mrReview?.enabled)
-      return { listened: true, observed: isMr }
+      const isTriage = Boolean(input.meta.triageCandidate) && settings.triage.enabled
+      return { listened: true, observed: isMr || isTriage }
     }
     if (input.source !== 'github') return { listened: false, reason: 'unsupported' }
     if (!settings.github?.enabled) return { listened: false, reason: 'sourceOff' }
@@ -41,12 +42,15 @@ export function sourceScope(settings: Settings): SourceScope {
     if (!repository) return { listened: false, reason: 'unsupported' }
     if (repository.toLowerCase() !== settings.github.repository.toLowerCase()) return { listened: false, reason: 'otherRepository' }
     const isPr = Boolean(input.meta.isPr) && Boolean(settings.github.prReview?.enabled)
-    return { listened: true, observed: isPr }
+    const isTriage = Boolean(input.meta.triageCandidate) && settings.triage.enabled
+    return { listened: true, observed: isPr || isTriage }
   } }
 }
 
 /** The rule a person's unaddressed chat message must match before its candidate may be accepted. */
 export const UNASKED_RULE = 'unasked'
+/** The rule a triaged issue, chat message, or tweet satisfies when triage approves implementation. */
+export const TRIAGE_RULE = 'triage'
 
 /** The Policy of one settings file, rebuilt whenever the round reads it. */
 export function buildPolicy(settings: Settings, scope: ReturnType<typeof sourceScope>) {
@@ -57,8 +61,9 @@ export function buildPolicy(settings: Settings, scope: ReturnType<typeof sourceS
     : source === 'gitlab'
     ? settings.gitlab?.allowed
     : settings.github?.allowed)?.map(id => id.toLowerCase()) ?? [])
+  const baseVersion = `${settings.policy.mode}:${settings.policy.rules.filter(rule => rule.enabled).map(rule => rule.id).join(',')}`
   return {
-    version: `${settings.policy.mode}:${settings.policy.rules.filter(rule => rule.enabled).map(rule => rule.id).join(',')}`,
+    version: settings.triage.enabled ? `${baseVersion}:triage=${settings.triage.mode}` : baseVersion,
     paused: false,
     evalTimeoutMs: 120_000,
     gate: (trigger: Trigger, _thread: Thread, _tickets: Ticket[], received?: ScopeResult): GateResult => {
@@ -88,13 +93,28 @@ export function buildPolicy(settings: Settings, scope: ReturnType<typeof sourceS
       const addressed = !!trigger.addressed
       const basis = addressed ? { via: 'listed' as const, addressed: trigger.addressed } : { via: 'admission' as const, cell: 'listedUnaddressed' as const }
       if (allowed && addressed) return { admissible: true, strength: 'explicit', basis }
+      if (settings.triage.enabled) {
+        // Community/unlisted mentions on Twitter or Feishu can safely enter read-only triage rather than bypassing into full execution.
+        if (addressed && !allowed && settings.triage.allowCommunity && (trigger.source === 'twitter' || trigger.source === 'feishu')) {
+          return { admissible: true, strength: 'inferred', basis: { via: 'admission', cell: 'unlistedAddressed', addressed: trigger.addressed } }
+        }
+        if (trigger.meta?.triageCandidate === true && (allowed || settings.triage.allowCommunity)) {
+          return { admissible: true, strength: 'inferred', basis: { via: 'admission', cell: allowed ? 'listedUnaddressed' : 'unlistedUnaddressed' } }
+        }
+        if (!addressed && observed && (allowed || settings.triage.allowCommunity)) {
+          return { admissible: true, strength: 'inferred', basis: { via: 'admission', cell: allowed ? 'listedUnaddressed' : 'unlistedUnaddressed' } }
+        }
+      }
       // Only the owner's unaddressed words in a scope the Source reads enter an assessment; everything else is noise.
       if (allowed && observed && settings.policy.mode !== 'off') return { admissible: true, strength: 'inferred', basis }
       return { admissible: false, reason: allowed ? 'notAddressed' : 'notAllowed' }
     },
     revalidate: () => true,
-    admitsInferred: (rules: readonly string[]) => settings.policy.mode === 'auto' && rules.length > 0
-      && rules.every(id => settings.policy.rules.some(rule => rule.enabled && rule.id === id)),
+    admitsInferred: (rules: readonly string[]) => {
+      if (settings.triage.enabled && settings.triage.mode === 'auto' && rules.includes(TRIAGE_RULE)) return true
+      return settings.policy.mode === 'auto' && rules.length > 0
+        && rules.every(id => settings.policy.rules.some(rule => rule.enabled && rule.id === id))
+    },
   }
 }
 

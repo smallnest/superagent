@@ -147,6 +147,53 @@ export const WorkflowSchema = z.object({
 
 export type Workflow = z.infer<typeof WorkflowSchema>
 
+/**
+ * Yetone/Magpie-style triage & auto-implementation settings: classify incoming bugs/features, investigate read-only,
+ * reply with analysis and decision, and optionally implement accepted items.
+ */
+export const TriageSchema = z.object({
+  /** Whether automated triage is enabled for unaddressed issues, chats, and tweets. */
+  enabled: z.boolean().default(false),
+  /** `observe` records verdicts only; `reply` posts analysis & decision; `auto` also implements `implement` decisions. */
+  mode: z.enum(['observe', 'reply', 'auto']).default('observe'),
+  /** Which message categories enter the reply/implement workflow; `other` is always ignored quietly. */
+  categories: z.array(z.enum(['bug_report', 'feature_request'])).default(['bug_report', 'feature_request']),
+  /** Add category/status labels (`bug`, `enhancement`, `wontfix`, `needs-info`, `duplicate`) to GitHub/GitLab issues. */
+  autoLabel: z.boolean().default(true),
+  /** Allow issues, chat messages, or tweets from outside `allowed` to be triaged read-only. */
+  allowCommunity: z.boolean().default(true),
+  /** Verification commands run after implementing an accepted triage item (e.g. `["pnpm check"]`). */
+  verifyCommands: z.array(z.string()).default([]),
+  /** Project-specific triage guidelines appended to the triage prompt (e.g. non-goals, style). */
+  guidelines: z.string().default(''),
+})
+
+export type Triage = z.infer<typeof TriageSchema>
+
+/**
+ * Self-evolving repository memory (`LESSONS.md`): records rules after implementations and prunes/promotes periodically.
+ */
+export const LessonsSchema = z.object({
+  /** Whether LESSONS.md recording and periodic pruning are enabled. */
+  enabled: z.boolean().default(true),
+  /** Path to the lessons file relative to `checkout`. */
+  file: z.string().min(1).default('LESSONS.md'),
+  /** Maximum lines before pruning trims or archives older single-occurrence entries. */
+  maxLines: z.number().int().min(40).max(2000).default(220),
+  /** How often (in days) periodic pruning runs automatically during `poll`. */
+  pruneIntervalDays: z.number().int().min(1).max(365).default(7),
+  /** Age in days after which a `Seen 1×` rule is archived during pruning. */
+  staleDays: z.number().int().min(7).max(3650).default(90),
+  /** Minimum `Seen N×` count before a rule is promoted to `promoteTo`. */
+  promoteThreshold: z.number().int().min(2).max(20).default(3),
+  /** Target standards file (relative to `checkout`) where repeated rules are promoted; empty disables promotion. */
+  promoteTo: z.string().default('AGENTS.md'),
+  /** Record lessons returned in implementation reports automatically into `LESSONS.md`. */
+  recordAfterImplementation: z.boolean().default(true),
+})
+
+export type Lessons = z.infer<typeof LessonsSchema>
+
 /** A host as `gitlab.host` names it: a DNS name or address, optionally with a port for a self-managed instance. */
 const HOST = /^[A-Za-z0-9.-]+(?::\d+)?$/
 /** A project path, subgroups included: `group/project` or `group/subgroup/project`. */
@@ -169,6 +216,10 @@ export const SettingsSchema = z.object({
     allowed: z.array(z.string()).default([]),
     /** Pull request review, checkout, and verification settings. */
     prReview: PrReviewSchema.optional(),
+    /** Whether to also poll open GitHub issues for triage (defaults to `triage.enabled` when unset). */
+    pollOpenIssues: z.boolean().optional(),
+    /** Issue labels skipped when polling open issues for triage. */
+    ignoreLabels: z.array(z.string()).optional(),
   }).optional(),
   feishu: z.object({
     enabled: z.boolean().default(true),
@@ -181,6 +232,8 @@ export const SettingsSchema = z.object({
     /** Feishu open ids that may ask for work; `syncChat`, when set, fills this list from the chat's members. */
     allowed: z.array(z.string()).default([]),
     syncChat: z.string().optional(),
+    /** Whether unaddressed group messages in listened chats enter triage/assessment (defaults to `triage.enabled` when unset). */
+    observeAllMessages: z.boolean().optional(),
   }).optional(),
   twitter: z.object({
     enabled: z.boolean().default(true),
@@ -207,9 +260,17 @@ export const SettingsSchema = z.object({
     allowed: z.array(z.string()).default([]),
     /** Merge request review, checkout, and verification settings. */
     mrReview: MrReviewSchema.optional(),
+    /** Whether to also poll open GitLab issues for triage (defaults to `triage.enabled` when unset). */
+    pollOpenIssues: z.boolean().optional(),
+    /** Issue labels skipped when polling open issues for triage. */
+    ignoreLabels: z.array(z.string()).optional(),
   }).optional(),
   /** Issue-by-issue approval workflow, asked and confirmed in Feishu. */
   workflow: WorkflowSchema.optional(),
+  /** Yetone/Magpie-style triage & implementation loop for issues, chats, and tweets. */
+  triage: TriageSchema.optional().transform(value => TriageSchema.parse(value ?? {})),
+  /** Self-evolving LESSONS.md management and periodic pruning. */
+  lessons: LessonsSchema.optional().transform(value => LessonsSchema.parse(value ?? {})),
   executor: ExecutorSchema.optional().transform(value => ExecutorSchema.parse(value ?? {})),
   policy: PolicySchema.optional().transform(value => PolicySchema.parse(value ?? {})),
   /** Who assesses a candidate and with what: the `claude` CLI, or a runner named here. */
