@@ -1,6 +1,6 @@
 {
   "name": "superagent-skill",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "type": "module",
   "description": "An always-on maintainer agent that watches GitHub/GitLab issues, Feishu chats, and Twitter/X, triages bugs and features like yetone/magpie, implements accepted work in isolated worktrees, replies with summaries, and self-evolves LESSONS.md across Claude Code, Codex, and opencode.",
   "bin": {
